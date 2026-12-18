@@ -20,7 +20,6 @@ var ErrCompressionFailed = errors.New("PDF compression failed")
 // Compressor compresses PDF files in place using Ghostscript.
 type Compressor struct {
 	enabled bool
-	binary  string
 	timeout time.Duration
 }
 
@@ -28,7 +27,6 @@ type Compressor struct {
 func New(enabled bool) *Compressor {
 	return &Compressor{
 		enabled: enabled,
-		binary:  "gs",
 		timeout: defaultGhostscriptTimeout,
 	}
 }
@@ -70,10 +68,6 @@ func (c *Compressor) CompressPDF(filePath string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
 
-	binary := c.binary
-	if binary == "" {
-		binary = "gs"
-	}
 	args := []string{
 		"-q",
 		"-dNOPAUSE",
@@ -88,7 +82,7 @@ func (c *Compressor) CompressPDF(filePath string) (bool, error) {
 		filePath,
 	}
 
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, "gs", args...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return false, fmt.Errorf("%w: %v: %s", ErrCompressionFailed, err, string(output))
 	}
