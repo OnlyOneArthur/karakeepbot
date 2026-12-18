@@ -20,10 +20,15 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags " \
     -X github.com/Madh93/karakeepbot/internal/version.commitHash=${COMMIT_HASH}" \
     -o bin/karakeepbot
 
-FROM scratch
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+FROM debian:bookworm-slim
+
+# ca-certificates for HTTPS and ghostscript for PDF compression (`gs`).
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates ghostscript && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY --from=build /app/config.default.toml /var/run/ko/config.default.toml
-COPY --from=build /app/bin/karakeepbot .
+COPY --from=build /app/bin/karakeepbot /karakeepbot
 
 ENTRYPOINT ["/karakeepbot"]
 CMD ["-config", "/var/run/ko/config.default.toml"]

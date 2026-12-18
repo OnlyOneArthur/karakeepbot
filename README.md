@@ -20,7 +20,8 @@
 
 ## Features
 
-- 📄 Add **text**, **URL** and **image bookmarks** into your Karakeep instance (tested on [v0.27.1](https://github.com/karakeep-app/karakeep/releases/tag/v0.27.1)).
+- 📄 Add **text**, **URL**, **image**, **PDF**, and **Markdown (.md)** bookmarks into your Karakeep instance (tested on [v0.27.1](https://github.com/karakeep-app/karakeep/releases/tag/v0.27.1)).
+- 🗜️ **Compress PDF files** with Ghostscript before upload (keeps the original if compression fails or does not reduce size; can be disabled with `compress = false`).
 - 🤖 Obtain **AI-generated tags** in **hashtag format** for easy searching on Telegram.
 - 🔒 **Mandatory chat ID allowlist** to prevent abuse (**thread ID allowlist** is also supported).
 - 🐳 **Production-ready Docker image** for easy **deployment**.
@@ -128,6 +129,14 @@ karakeepbot
 ```
 
 Supported schemes: `socks5://`, `http://`, `https://`.
+
+### Document support and PDF compression
+
+Send PDF files to the bot to save them as Karakeep PDF asset bookmarks (Karakeep extracts their text layer and generates a preview). Send `.md` / `.markdown` files to save their content directly as Karakeep text bookmarks (Karakeep's limit is 100,000 characters per text bookmark). Other document types (DOCX, PPTX, XLSX, ...) are rejected with a reply.
+
+PDFs are compressed with Ghostscript (`-dPDFSETTINGS=/ebook`) before upload when `[fileprocessor] compress = true` (the default). The compressed file is only used if it is smaller than the original; otherwise the original is uploaded. Compression failures are logged and the original file is uploaded. Disable or tune it via `KARAKEEPBOT_FILEPROCESSOR_COMPRESS=false` or `KARAKEEPBOT_FILEPROCESSOR_MAXSIZE`.
+
+Note: the Docker image now uses `debian:bookworm-slim` instead of `scratch` so Ghostscript is available. If you build with `ko` instead of Docker, add Ghostscript to the base image yourself or set `compress = false`.
 
 ### Security Concerns
 

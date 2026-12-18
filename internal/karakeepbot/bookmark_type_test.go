@@ -36,6 +36,23 @@ func TestBookmarkConstructors(t *testing.T) {
 			t.Errorf("NewAssetBookmark(%q, %q) created an invalid bookmark: %+v", assetID, assetType, *bookmark)
 		}
 	})
+
+	// Test NewDocumentAssetBookmark
+	t.Run("creates a valid document asset bookmark", func(t *testing.T) {
+		assetID := "asset-pdf-123"
+		bookmark := NewDocumentAssetBookmark(assetID, PdfAssetType, "paper.pdf", "A note")
+		if bookmark.Type != "asset" || bookmark.AssetID != assetID || bookmark.AssetType != PdfAssetType || bookmark.FileName != "paper.pdf" || bookmark.Title != "paper.pdf" || bookmark.Note != "A note" {
+			t.Errorf("NewDocumentAssetBookmark() created an invalid bookmark: %+v", *bookmark)
+		}
+	})
+
+	t.Run("truncates long document titles", func(t *testing.T) {
+		longName := strings.Repeat("a", 200) + ".pdf"
+		bookmark := NewDocumentAssetBookmark("asset-1", PdfAssetType, longName, "")
+		if got := len([]rune(bookmark.Title)); got != 153 {
+			t.Errorf("title length = %d, want 153 (150 runes + ellipsis)", got)
+		}
+	})
 }
 
 // TestBookmarkStringer verifies the String() method for all bookmark types.
@@ -59,6 +76,11 @@ func TestBookmarkStringer(t *testing.T) {
 			name:     "AssetBookmark for image",
 			bookmark: NewAssetBookmark("img-uuid-456", ImageAssetType, ""),
 			expected: `AssetBookmark (Type: image, ID: img-uuid-456)`,
+		},
+		{
+			name:     "AssetBookmark for PDF",
+			bookmark: NewDocumentAssetBookmark("pdf-uuid-789", PdfAssetType, "document.pdf", ""),
+			expected: `AssetBookmark (Type: pdf, ID: pdf-uuid-789)`,
 		},
 	}
 
@@ -98,6 +120,16 @@ func TestToJSONReader(t *testing.T) {
 			name:     "AssetBookmark with note to JSON",
 			bookmark: NewAssetBookmark("img-uuid-789", ImageAssetType, "My awesome image"),
 			expected: `{"type":"asset","assetId":"img-uuid-789","assetType":"image","title":"My awesome image","note":"My awesome image"}`,
+		},
+		{
+			name:     "PDF document AssetBookmark to JSON",
+			bookmark: NewDocumentAssetBookmark("pdf-uuid-123", PdfAssetType, "paper.pdf", ""),
+			expected: `{"type":"asset","assetId":"pdf-uuid-123","assetType":"pdf","fileName":"paper.pdf","title":"paper.pdf"}`,
+		},
+		{
+			name:     "PDF document AssetBookmark with note to JSON",
+			bookmark: NewDocumentAssetBookmark("pdf-uuid-456", PdfAssetType, "paper.pdf", "From Telegram"),
+			expected: `{"type":"asset","assetId":"pdf-uuid-456","assetType":"pdf","fileName":"paper.pdf","title":"paper.pdf","note":"From Telegram"}`,
 		},
 	}
 

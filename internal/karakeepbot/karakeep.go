@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -93,77 +94,45 @@ func (k Karakeep) RetrieveBookmarkById(ctx context.Context, id string) (*Karakee
 	return &bookmark, nil
 }
 
-// CreateAsset uploads a file to Karakeep and returns the asset details.
-// This version streams the request body, which is more memory-efficient and robust.
+// CreateAsset uploads a file to Karakeep using the file's base name as the
+// multipart filename and returns the asset details.
 func (k Karakeep) CreateAsset(ctx context.Context, filePath string, mimeType string) (*KarakeepAsset, error) {
-	pipeReader, pipeWriter := io.Pipe()
-	writer := multipart.NewWriter(pipeWriter)
-	errChan := make(chan error, 1)
+	return k.CreateAssetWithFileName(ctx, filePath, filepath.Base(filePath), mimeType)
+}
 
-	go func() {
-		// Use a single error variable to capture the first failure.
-		var err error
-
-		// This defer ensures we always close the channel, signaling completion to the main function.
-		defer close(errChan)
-
-		// Defer the closing of the pipe and multipart writers.
-		// The function will capture the 'err' variable by reference.
-		// They will run in LIFO order: writer.Close() first, then pipeWriter.Close().
-		defer func() {
-			if closeErr := pipeWriter.Close(); closeErr != nil && err == nil {
-				err = fmt.Errorf("failed to close pipe writer: %w", closeErr)
-			}
-		}()
-		defer func() {
-			if closeErr := writer.Close(); closeErr != nil && err == nil {
-				err = fmt.Errorf("failed to close multipart writer: %w", closeErr)
-			}
-		}()
-
-		// The rest of the logic is wrapped in a function to make error handling clean.
-		// If this function returns an error, it gets sent to the channel.
-		err = func() error {
-			file, err := os.Open(filePath)
-			if err != nil {
-				return fmt.Errorf("failed to open file: %w", err)
-			}
-			defer func() {
-				if closeErr := file.Close(); closeErr != nil && err == nil {
-					err = fmt.Errorf("failed to close file: %w", closeErr)
-				}
-			}()
-
-			fileName := filepath.Base(filePath)
-			part, err := writer.CreatePart(textproto.MIMEHeader{
-				"Content-Disposition": []string{fmt.Sprintf(`form-data; name="file"; filename="%s"`, fileName)},
-				"Content-Type":        []string{mimeType},
-			})
-			if err != nil {
-				return fmt.Errorf("failed to create form part: %w", err)
-			}
-
-			if _, err := io.Copy(part, file); err != nil {
-				return fmt.Errorf("failed to copy file to form: %w", err)
-			}
-
-			return nil // Success
-		}()
-
-		// If any error occurred in the logic above, send it to the channel.
-		if err != nil {
-			errChan <- err
-		}
+// CreateAssetWithFileName uploads a file to Karakeep with an explicit
+// multipart filename and returns the asset details. The multipart body is
+// buffered in memory so the request is sent with a known Content-Length.
+// Streaming with io.Pipe triggers chunked transfer encoding, which the
+// Karakeep asset endpoint currently rejects with HTTP 500.
+func (k Karakeep) CreateAssetWithFileName(ctx context.Context, filePath, fileName, mimeType string) (*KarakeepAsset, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer func() {
+		_ = file.Close()
 	}()
 
-	// Make the HTTP request. This will now correctly unblock when the pipeWriter is closed.
-	response, err := k.PostAssetsWithBodyWithResponse(ctx, writer.FormDataContentType(), pipeReader)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
 
-	// Check for errors from the goroutine. This also waits for the goroutine to finish its cleanup.
-	if goroutineErr := <-errChan; goroutineErr != nil {
-		return nil, goroutineErr
+	disposition := mime.FormatMediaType("form-data", map[string]string{"name": "file", "filename": fileName})
+	part, err := writer.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": []string{disposition},
+		"Content-Type":        []string{mimeType},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create form part: %w", err)
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return nil, fmt.Errorf("failed to copy file to form: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
 	}
 
+	response, err := k.PostAssetsWithBodyWithResponse(ctx, writer.FormDataContentType(), bytes.NewReader(body.Bytes()))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("request cancelled: %w", ctx.Err())

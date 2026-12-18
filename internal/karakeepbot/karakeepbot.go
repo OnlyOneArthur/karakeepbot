@@ -16,6 +16,7 @@ import (
 
 	"github.com/Madh93/go-karakeep"
 	"github.com/Madh93/karakeepbot/internal/config"
+	"github.com/Madh93/karakeepbot/internal/filecompressor"
 	"github.com/Madh93/karakeepbot/internal/fileprocessor"
 	"github.com/Madh93/karakeepbot/internal/filevalidator"
 	"github.com/Madh93/karakeepbot/internal/logging"
@@ -26,6 +27,10 @@ import (
 // complete before proceeding. At 5s per retry, 6 retries = ~30s timeout.
 const maxTagRetries = 6
 
+// maxBookmarkTextLength is Karakeep's maximum text bookmark length in UTF-16
+// code units (see packages/shared/types/bookmarks.ts in Karakeep).
+const maxBookmarkTextLength = 100000
+
 // KarakeepBot represents the bot with its dependencies, including the Karakeep
 // client, Telegram bot, logger and other options.
 type KarakeepBot struct {
@@ -34,6 +39,7 @@ type KarakeepBot struct {
 	logger         *logging.Logger
 	fileProcessor  *fileprocessor.Processor
 	fileValidators map[string]fileprocessor.Validator
+	fileCompressor *filecompressor.Compressor
 	allowlist      []int64
 	threads        []int
 	waitInterval   int
@@ -49,17 +55,28 @@ func New(logger *logging.Logger, config *config.Config) *KarakeepBot {
 	}
 
 	// Setup Supported File Validators
-	fileValidators := make(map[string]fileprocessor.Validator)
-	fileValidators["image/jpeg"] = filevalidator.ImageValidator
-	fileValidators["image/png"] = filevalidator.ImageValidator
-	fileValidators["image/webp"] = filevalidator.ImageValidator
+	supportedValidators := map[string]fileprocessor.Validator{
+		"image/jpeg":      filevalidator.ImageValidator,
+		"image/png":       filevalidator.ImageValidator,
+		"image/webp":      filevalidator.ImageValidator,
+		"application/pdf": filevalidator.PDFValidator,
+		"text/markdown":   filevalidator.MarkdownValidator,
+	}
 
-	// Check if the validators passed in the configuration are supported
-	if len(config.FileProcessor.Mimetypes) > 0 {
+	// When no MIME type allowlist is configured, allow every supported type.
+	// Otherwise, restrict document handling to the configured types.
+	fileValidators := make(map[string]fileprocessor.Validator)
+	if len(config.FileProcessor.Mimetypes) == 0 {
+		for mimetype, validator := range supportedValidators {
+			fileValidators[mimetype] = validator
+		}
+	} else {
 		for _, mimetype := range config.FileProcessor.Mimetypes {
-			if _, supported := fileValidators[mimetype]; !supported {
+			validator, supported := supportedValidators[mimetype]
+			if !supported {
 				logger.Fatal("Configuration error: unsupported MIME type configured", "mime_type", mimetype)
 			}
+			fileValidators[mimetype] = validator
 		}
 	}
 
@@ -71,6 +88,7 @@ func New(logger *logging.Logger, config *config.Config) *KarakeepBot {
 		waitInterval:   config.Karakeep.Interval,
 		fileProcessor:  fileProcessor,
 		fileValidators: fileValidators,
+		fileCompressor: filecompressor.New(config.FileProcessor.Compress),
 		logger:         logger,
 	}
 }
@@ -146,7 +164,30 @@ func (kb KarakeepBot) handler(ctx context.Context, _ *Bot, update *TelegramUpdat
 	hashtags := bookmark.Hashtags()
 
 	// Send back with hashtags
-	if msg.Photo != nil {
+	if msg.Document != nil {
+		if msg.isPDFDocument() {
+			// Add hashtags to caption and send back the document
+			caption := msg.Caption
+			if caption != "" {
+				caption += "\n\n"
+			}
+			caption += hashtags
+
+			kb.logger.Debug("Sending updated document with hashtags", msg.Attrs()...)
+			if err := kb.telegram.SendDocumentWithCaption(ctx, &msg, msg.Document.FileID, caption); err != nil {
+				kb.logger.Error("Failed to send document with caption", msg.AttrsWithError(err)...)
+				return
+			}
+		} else {
+			msg.Text = documentSavedText(msg.Document.FileName, hashtags)
+
+			kb.logger.Debug("Sending updated message with hashtags", msg.Attrs()...)
+			if err := kb.telegram.SendNewMessage(ctx, &msg); err != nil {
+				kb.logger.Error("Failed to send new message", msg.AttrsWithError(err)...)
+				return
+			}
+		}
+	} else if msg.Photo != nil {
 		// Add hashtags
 		caption := msg.Caption + "\n\n" + hashtags
 
@@ -228,6 +269,10 @@ func (kb *KarakeepBot) waitForTagCompletion(ctx context.Context, bookmark *Karak
 // parseMessage parses the incoming Telegram message and returns the
 // corresponding Bookmark type.
 func (kb KarakeepBot) parseMessage(ctx context.Context, msg TelegramMessage) (BookmarkType, error) {
+	if msg.Document != nil {
+		return kb.handleDocumentMessage(ctx, msg)
+	}
+
 	if msg.Photo != nil {
 		return kb.handlePhotoMessage(ctx, msg)
 	}
@@ -384,4 +429,186 @@ func (kb *KarakeepBot) handlePhotoMessage(ctx context.Context, msg TelegramMessa
 		}
 	}
 	return ab, nil
+}
+
+// handleDocumentMessage processes a message containing a document.
+func (kb *KarakeepBot) handleDocumentMessage(ctx context.Context, msg TelegramMessage) (BookmarkType, error) {
+	doc := msg.Document
+	if doc == nil {
+		return nil, errors.New("message has no document")
+	}
+
+	kb.logger.Debug("Handling Telegram document", "file_id", doc.FileID, "file_name", doc.FileName, "mime_type", doc.MimeType, "file_size", doc.FileSize)
+
+	switch {
+	case msg.isPDFDocument():
+		return kb.handlePDFDocument(ctx, msg)
+	case msg.isMarkdownDocument():
+		return kb.handleMarkdownDocument(ctx, msg)
+	default:
+		kb.sendErrorReply(ctx, &msg, "⚠️ Unsupported document type. Only PDF and Markdown (.md) files are supported.")
+		return nil, fmt.Errorf("unsupported document type: %s (%s)", doc.FileName, doc.MimeType)
+	}
+}
+
+// handlePDFDocument downloads, optionally compresses, and uploads a PDF document
+// as a Karakeep asset bookmark.
+func (kb *KarakeepBot) handlePDFDocument(ctx context.Context, msg TelegramMessage) (bookmark BookmarkType, err error) {
+	doc := msg.Document
+	validator, allowed := kb.fileValidators["application/pdf"]
+	if !allowed {
+		kb.sendErrorReply(ctx, &msg, "⚠️ PDF bookmarks are disabled in this bot's configuration")
+		return nil, errors.New("PDF MIME type is not enabled")
+	}
+
+	fileURL, err := kb.telegram.GetFileURL(ctx, doc.FileID)
+	if err != nil {
+		kb.logger.Error("Failed to get file URL", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to process PDF from Telegram servers, try again later")
+		return nil, errors.New("couldn't get file URL")
+	}
+
+	filePath, mimeType, err := kb.fileProcessor.Process(fileURL, validator)
+	if err != nil {
+		kb.logger.Error("Failed to process PDF", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to process PDF")
+		return nil, errors.New("couldn't process PDF")
+	}
+	defer func() {
+		if cleanupErr := kb.fileProcessor.Cleanup(filePath); cleanupErr != nil {
+			kb.logger.Error("Failed to cleanup temporary file", "path", filePath, "error", cleanupErr)
+			if err == nil {
+				err = cleanupErr
+			}
+		}
+	}()
+
+	kb.logger.Debug("Detected MIME type", "mime_type", mimeType)
+
+	if kb.fileCompressor != nil {
+		compressed, compressErr := kb.fileCompressor.CompressPDF(filePath)
+		if compressErr != nil {
+			kb.logger.Warn("Failed to compress PDF, uploading original", "error", compressErr)
+		} else if compressed {
+			kb.logger.Info("Compressed PDF before upload")
+		}
+	}
+
+	fileName := strings.TrimSpace(doc.FileName)
+	if fileName == "" {
+		fileName = "document.pdf"
+	}
+
+	asset, err := kb.karakeep.CreateAssetWithFileName(ctx, filePath, fileName, mimeType)
+	if err != nil {
+		kb.logger.Error("Failed to upload asset", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to upload PDF to Karakeep")
+		return nil, errors.New("couldn't upload asset")
+	}
+
+	kb.logger.Debug("Asset uploaded successfully", "asset_id", asset.AssetId)
+
+	note := buildNote(msg.Caption, msg.ContextNote())
+	ab := NewDocumentAssetBookmark(asset.AssetId, PdfAssetType, fileName, note)
+	return ab, nil
+}
+
+// handleMarkdownDocument downloads a Markdown document and stores its content
+// as a Karakeep text bookmark.
+func (kb *KarakeepBot) handleMarkdownDocument(ctx context.Context, msg TelegramMessage) (bookmark BookmarkType, err error) {
+	doc := msg.Document
+	validator, allowed := kb.fileValidators["text/markdown"]
+	if !allowed {
+		kb.sendErrorReply(ctx, &msg, "⚠️ Markdown bookmarks are disabled in this bot's configuration")
+		return nil, errors.New("markdown MIME type is not enabled")
+	}
+
+	fileURL, err := kb.telegram.GetFileURL(ctx, doc.FileID)
+	if err != nil {
+		kb.logger.Error("Failed to get file URL", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to process Markdown file from Telegram servers, try again later")
+		return nil, errors.New("couldn't get file URL")
+	}
+
+	filePath, _, err := kb.fileProcessor.Process(fileURL, validator)
+	if err != nil {
+		kb.logger.Error("Failed to process Markdown file", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to process Markdown file")
+		return nil, errors.New("couldn't process Markdown file")
+	}
+	defer func() {
+		if cleanupErr := kb.fileProcessor.Cleanup(filePath); cleanupErr != nil {
+			kb.logger.Error("Failed to cleanup temporary file", "path", filePath, "error", cleanupErr)
+			if err == nil {
+				err = cleanupErr
+			}
+		}
+	}()
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		kb.logger.Error("Failed to read Markdown file", msg.AttrsWithError(err)...)
+		kb.sendErrorReply(ctx, &msg, "⚠️ Failed to read Markdown file")
+		return nil, errors.New("couldn't read Markdown file")
+	}
+
+	content := string(data)
+	if textLength(content) > maxBookmarkTextLength {
+		kb.sendErrorReply(ctx, &msg, fmt.Sprintf("⚠️ Markdown file is too large for a Karakeep note (max %d characters)", maxBookmarkTextLength))
+		return nil, fmt.Errorf("markdown file exceeds Karakeep text bookmark limit of %d characters", maxBookmarkTextLength)
+	}
+
+	tb := NewTextBookmark(content)
+	tb.Note = buildMarkdownNote(doc.FileName, msg.Caption, msg.ContextNote())
+	kb.logger.Debug("Prepared Markdown text bookmark", "characters", textLength(content))
+	return tb, nil
+}
+
+// sendErrorReply sends a user-facing error reply, logging any failure to send it.
+func (kb *KarakeepBot) sendErrorReply(ctx context.Context, msg *TelegramMessage, text string) {
+	if err := kb.telegram.SendReply(ctx, msg, text); err != nil {
+		kb.logger.Error("Failed to send reply to user", msg.AttrsWithError(err)...)
+	}
+}
+
+// documentSavedText builds the confirmation message sent after a non-PDF
+// document (Markdown) is saved as a text bookmark.
+func documentSavedText(fileName, hashtags string) string {
+	name := strings.TrimSpace(fileName)
+	if name == "" {
+		name = "Markdown document"
+	}
+	if hashtags == "" {
+		return "📝 " + name
+	}
+	return fmt.Sprintf("📝 %s\n\n%s", name, hashtags)
+}
+
+// buildMarkdownNote builds the note attached to a Markdown text bookmark.
+func buildMarkdownNote(fileName, caption, contextNote string) string {
+	var parts []string
+	if name := strings.TrimSpace(fileName); name != "" {
+		parts = append(parts, "📝 "+name)
+	}
+	if caption := strings.TrimSpace(caption); caption != "" {
+		parts = append(parts, caption)
+	}
+	if contextNote = strings.TrimSpace(contextNote); contextNote != "" {
+		parts = append(parts, contextNote)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// textLength returns the length of a string in UTF-16 code units, matching
+// JavaScript's String.length used by Karakeep's schema validation.
+func textLength(s string) int {
+	length := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			length += 2
+		} else {
+			length++
+		}
+	}
+	return length
 }

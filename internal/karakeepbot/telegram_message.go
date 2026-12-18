@@ -2,6 +2,7 @@ package karakeepbot
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -183,4 +184,28 @@ func (tm TelegramMessage) ContextNote() string {
 // MessageTime returns the message timestamp as time.Time.
 func (tm TelegramMessage) MessageTime() time.Time {
 	return time.Unix(int64(tm.Date), 0)
+}
+
+// isPDFDocument reports whether the message contains a PDF document. It
+// considers both the MIME type reported by Telegram and the file extension.
+func (tm TelegramMessage) isPDFDocument() bool {
+	if tm.Document == nil {
+		return false
+	}
+	mimeType := strings.ToLower(strings.TrimSpace(tm.Document.MimeType))
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(tm.Document.FileName)))
+	return mimeType == "application/pdf" || ext == ".pdf"
+}
+
+// isMarkdownDocument reports whether the message contains a Markdown document.
+// Telegram clients often send .md files as application/octet-stream or
+// text/plain, so the file extension is checked in addition to the MIME type.
+// PDF detection takes precedence over a misleading Markdown extension.
+func (tm TelegramMessage) isMarkdownDocument() bool {
+	if tm.Document == nil || tm.isPDFDocument() {
+		return false
+	}
+	mimeType := strings.ToLower(strings.TrimSpace(tm.Document.MimeType))
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(tm.Document.FileName)))
+	return mimeType == "text/markdown" || mimeType == "text/x-markdown" || ext == ".md" || ext == ".markdown"
 }

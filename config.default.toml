@@ -70,9 +70,14 @@ tempdir = ""
 # Maximum allowed file size in bytes (default: 10485760, which is 10MB)
 maxsize = 10485760
 
-# Allowed MIME types for file download/uploads. If the list is empty, no
-# validation will be performed on the file type.
-mimetypes = ["image/jpeg", "image/png", "image/webp"]
+# Allowed MIME types for file download/uploads. If the list is empty, all
+# supported types are allowed.
+mimetypes = ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/markdown"]
+
+# Compress PDF files with Ghostscript before uploading them to Karakeep.
+# Only used when the file is smaller after compression; falls back to the
+# original file on failure. Requires Ghostscript (gs) in the container.
+compress = true
 
 # Maximum time to wait for file download in seconds (default: 30)
 timeout = 30

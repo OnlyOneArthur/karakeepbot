@@ -12,6 +12,7 @@ type FileProcessorConfig struct {
 	Maxsize   int64    `koanf:"maxsize"`   // Maximum allowed file size in bytes.
 	Timeout   int      `koanf:"timeout"`   // Maximum time to wait for file download in seconds.
 	Mimetypes []string `koanf:"mimetypes"` // Allowed MIME types. If empty, all types are allowed.
+	Compress  bool     `koanf:"compress"`  // Compress PDF files with Ghostscript before upload.
 }
 
 // Validate checks if the FileProcessor configuration is valid.

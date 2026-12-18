@@ -96,8 +96,13 @@ var DefaultConfig = Config{
 			"image/jpeg",
 			"image/png",
 			"image/webp",
+			// PDF documents (uploaded as Karakeep asset bookmarks)
+			"application/pdf",
+			// Markdown documents (stored as Karakeep text bookmarks)
+			"text/markdown",
 		},
-		Timeout: 30, // In seconds
+		Timeout:  30,   // In seconds
+		Compress: true, // Compress PDFs with Ghostscript before upload
 	},
 	Path: DefaultPath,
 }
